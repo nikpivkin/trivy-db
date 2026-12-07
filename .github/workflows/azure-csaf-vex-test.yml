@@ -1,0 +1,78 @@
+name: Test Azure Linux CSAF VEX
+on:
+  push:
+    branches:
+      - test/azure-csaf-vex
+
+env:
+  # A commit of the data branch that the vuln-list-update fork fills with azure-csaf-vex.
+  AZURE_CSAF_VEX_DATA: 4d456720afc660a2ae2e75391835ca8e08edf55c
+  VERSION: 2
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build DB
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out code
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install bbolt
+        run: go install go.etcd.io/bbolt/cmd/bbolt@v1.3.5
+
+      - name: Download vuln-list and advisories
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make db-fetch-langs db-fetch-vuln-list
+
+      - name: Add Azure Linux CSAF VEX data
+        run: |
+          curl -fsSL "https://github.com/nikpivkin/vuln-list-update/archive/${AZURE_CSAF_VEX_DATA}.tar.gz" |
+            tar xz -C cache/vuln-list --strip-components=1 --wildcards '*/azure-csaf-vex/*'
+          find cache/vuln-list/azure-csaf-vex -name '*.json' | wc -l
+
+      - name: Build the binary
+        run: make build
+
+      - name: Build database
+        run: make db-build
+
+      - name: Compact DB
+        run: make db-compact
+
+      - name: Compress assets
+        run: make db-compress
+
+      - name: Move DB
+        run: mv assets/db.tar.gz .
+
+      - name: Login to GitHub Packages Container registry
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install oras
+        run: |
+          curl -LO https://github.com/oras-project/oras/releases/download/v1.2.0/oras_1.2.0_linux_amd64.tar.gz
+          tar -xvf ./oras_1.2.0_linux_amd64.tar.gz
+
+      - name: Upload DB to GHCR
+        run: |
+          for tag in latest "${VERSION}"; do
+            ./oras push --artifact-type application/vnd.aquasec.trivy.config.v1+json \
+              "ghcr.io/${GITHUB_REPOSITORY,,}:${tag}" \
+              db.tar.gz:application/vnd.aquasec.trivy.db.layer.v1.tar+gzip
+          done
